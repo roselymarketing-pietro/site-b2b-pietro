@@ -19,6 +19,7 @@ import csv
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from compress import comprimir, preparar
@@ -30,6 +31,7 @@ SKUS_POR_LOTE = 25
 LIMITE_BYTES = 200 * 1024
 VIDEO = {".mp4", ".mov", ".webm"}
 AGENTE = {"User-Agent": "Mozilla/5.0 (pietro-b2b-compressao)"}
+PARALELO = 12
 
 
 def ler_manifesto():
@@ -55,14 +57,39 @@ def pedir(url, metodo="GET", tentativas=3):
             time.sleep(2 * (t + 1))
 
 
+def tamanho(url):
+    """Peso do arquivo sem baixar: HEAD; se o servidor recusar, pede só 1 byte."""
+    try:
+        h, _ = pedir(url, "HEAD", tentativas=2)
+        if h.get("Content-Length"):
+            return int(h["Content-Length"])
+    except Exception:  # noqa: BLE001
+        pass
+    req = urllib.request.Request(url, headers={**AGENTE, "Range": "bytes=0-0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        cr = r.headers.get("Content-Range", "")
+        if "/" in cr:
+            return int(cr.rsplit("/", 1)[1])
+        return int(r.headers.get("Content-Length") or 0)
+
+
 def medir(linhas):
-    total, falhas = 0, []
-    for l in linhas:
+    total, falhas, feitos = 0, [], 0
+
+    def um(l):
         try:
-            h, _ = pedir(l["url"], "HEAD")
-            total += int(h.get("Content-Length") or 0)
+            return l, tamanho(l["url"]), None
         except Exception as e:  # noqa: BLE001
-            falhas.append((l["original"], str(e)))
+            return l, 0, str(e)
+
+    with ThreadPoolExecutor(PARALELO) as ex:
+        for l, t, erro in ex.map(um, linhas):
+            feitos += 1
+            total += t
+            if erro:
+                falhas.append((l["original"], erro))
+            if feitos % 200 == 0:
+                print(f"{feitos}/{len(linhas)} medidos", flush=True)
     RELATORIOS.mkdir(exist_ok=True)
     mb = total / 1024 / 1024
     texto = [
@@ -94,16 +121,34 @@ def processar(linhas, lote):
         nome = f"{n:02d}"
 
     ok, pulados, acima, falhas, videos = 0, 0, [], [], 0
-    for l in linhas:
-        if l["sku"] not in escolhidos:
-            continue
+    escolhidas = [l for l in linhas if l["sku"] in escolhidos]
+
+    def baixar(l):
+        orig = RAIZ / l["original"]
+        if orig.exists():
+            return l, None
+        try:
+            _, dados = pedir(l["url"])
+            orig.parent.mkdir(parents=True, exist_ok=True)
+            orig.write_bytes(dados)
+            return l, None
+        except Exception as e:  # noqa: BLE001
+            return l, str(e)
+
+    baixadas = []
+    with ThreadPoolExecutor(PARALELO) as ex:
+        for i, (l, erro) in enumerate(ex.map(baixar, escolhidas), 1):
+            if erro:
+                falhas.append(f"{l['original']}: {erro}")
+            else:
+                baixadas.append(l)
+            if i % 100 == 0:
+                print(f"{i}/{len(escolhidas)} baixadas", flush=True)
+
+    for l in baixadas:
         orig = RAIZ / l["original"]
         comp = RAIZ / l["comprimida"]
         try:
-            if not orig.exists():
-                _, dados = pedir(l["url"])
-                orig.parent.mkdir(parents=True, exist_ok=True)
-                orig.write_bytes(dados)
             if orig.suffix.lower() in VIDEO:
                 videos += 1
                 continue

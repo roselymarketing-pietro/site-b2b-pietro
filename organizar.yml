@@ -1,0 +1,57 @@
+name: Organizar fotos por SKU
+
+# Move as fotos soltas em comprimidas/ (ou originais/) para uma pasta por SKU.
+# O SKU é a parte do nome antes do primeiro "_" (ex.: 2642_macaquinho-saia-imp_01.jpg -> comprimidas/2642/).
+# Roda sozinha a cada upload de arquivos soltos nessas pastas, e também pelo botão Run workflow.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "comprimidas/*"
+      - "originais/*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fotos-b2b
+  cancel-in-progress: false
+
+jobs:
+  organizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Mover arquivos soltos para a pasta do SKU
+        run: |
+          movidos=0
+          for raiz in comprimidas originais; do
+            [ -d "$raiz" ] || continue
+            for arquivo in "$raiz"/*; do
+              [ -f "$arquivo" ] || continue
+              nome=$(basename "$arquivo")
+              case "$nome" in
+                *_*) ;;
+                *) echo "Ignorado (sem SKU no nome): $nome"; continue ;;
+              esac
+              sku="${nome%%_*}"
+              mkdir -p "$raiz/$sku"
+              git mv "$arquivo" "$raiz/$sku/$nome"
+              movidos=$((movidos + 1))
+            done
+          done
+          echo "Arquivos movidos: $movidos"
+
+      - name: Gravar no repositório
+        run: |
+          git config user.name "fotos-b2b-bot"
+          git config user.email "fotos-b2b-bot@users.noreply.github.com"
+          if git diff --cached --quiet; then
+            echo "Nada para organizar."
+          else
+            git commit -m "Organiza fotos por SKU"
+            git push
+          fi
